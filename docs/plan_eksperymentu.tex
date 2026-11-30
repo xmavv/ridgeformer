@@ -1,0 +1,241 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[polish]{babel}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{amsmath,amssymb}
+\usepackage{caption}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+
+\hypersetup{colorlinks=false, hidelinks}
+
+\pagestyle{plain}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{2.5cm}
+
+{\LARGE Plan eksperymentu badawczego}\\[0.6cm]
+{\Large Ridgeformer + wa\.zony pooling lokalnych token\'ow}\\[0.35cm]
+
+\vspace{1.8cm}
+
+% Autorzy - uzupe{\l}nij
+\vspace{2.5cm}
+
+\begin{tabular}{@{}ll@{}}
+\textbf{Kod} & \url{https://github.com/KNITPhoenix/Ridgeformer} \\
+\textbf{Papier} & \url{https://arxiv.org/pdf/2506.01806} \\
+\end{tabular}
+
+\vfill
+Wroc{\l}aw, 2026
+\end{titlepage}
+
+\tableofcontents
+\newpage
+
+%══════════════════════════════════════════════════════════════════════════════
+\section{Motywacja i cel badawczy}
+
+Ridgeformer~\cite{ridgeformer2025} to wieloetapowy model matchingowy odcisk\'ow palc\'ow
+dzia{\l}aj\k{a}cy w scenariuszu \emph{cross-domain}: por\'ownuje zdj\k{e}cia
+\textbf{contactless} (CL, np.\ fotografie telefonem) ze zdj\k{e}ciami
+\textbf{contact-based} (CB, klasyczny skaner). Contactless jest cz\k{e}sto
+rozmazany, ma niski kontrast, zniekszta{\l}cenia perspektywy i niepe{\l}n\k{a}
+widoczno\'s\'c grzbiet\'ow - to w{\l}a\'snie g{\l}\'owna motywacja rozszerzenia.
+
+\subsection*{Problem w obecnym modelu}
+Po etapie lokalnego dopasowania (fusion) model sk{\l}ada wektor ko\'ncowy przez
+\textbf{r\'own\k{a} \'sredni\k{a}} wszystkich token\'ow. Region ostre
+(czytelne grzbiety) i region s{\l}abe (blur, t{\l}o) wchodz\k{a} do embeddingu
+z \textbf{t\k{a} sam\k{a} wag\k{a}}.
+
+\subsection*{Hipoteza}
+Wa\.zony pooling token\'ow po fusion lepiej podkre\'sla informatywne regiony
+ni\.z r\'owny \texttt{mean}, co obni\.zy EER / podniesie TAR@FAR na parach CB\,$\leftrightarrow$\,CL.
+
+Zak{\l}ada si\k{e} wykorzystanie gotowego ViT oraz warstwy fusion z oficjalnych
+checkpoint\'ow, z zamro\.zeniem ich parametr\'ow i do{\l}o\.zeniem (oraz ewentualnym
+dotrenowaniem) warstwy wa\.zenia.
+
+%══════════════════════════════════════════════════════════════════════════════
+\section{Architektura Ridgeformer}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, align=center,
+              minimum height=1.05cm, minimum width=2.4cm},
+  arr/.style={-{Latex}, thick}
+]
+  % Stage 1
+  \node[box] (a1) {Obraz A};
+  \node[box, right=0.55cm of a1] (t1) {Tokeny A};
+  \node[box, right=0.55cm of t1] (m1) {\texttt{mean}};
+  \node[box, right=0.55cm of m1] (v1) {Wektor A};
+  \node[box, below=0.55cm of a1] (a2) {Obraz B};
+  \node[box, right=0.55cm of a2] (t2) {Tokeny B};
+  \node[box, right=0.55cm of t2] (m2) {\texttt{mean}};
+  \node[box, right=0.55cm of m2] (v2) {Wektor B};
+  \node[box, right=1.1cm of $(v1)!0.5!(v2)$,
+        minimum width=2.6cm] (cmp) {Por\'ownaj\\wektory};
+  \draw[arr] (a1)--(t1)--(m1)--(v1);
+  \draw[arr] (a2)--(t2)--(m2)--(v2);
+  \draw[arr] (v1)--(cmp);
+  \draw[arr] (v2)--(cmp);
+  \node[above=0.15cm of t1, font=\bfseries\small] {Stage 1 - globalnie};
+
+  % Stage 2
+  \begin{scope}[yshift=-4.4cm]
+    \node[box] (s2a) {Tokeny A};
+    \node[box, below=0.45cm of s2a] (s2b) {Tokeny B};
+    \node[box, right=0.7cm of $(s2a)!0.5!(s2b)$,
+          minimum width=2.8cm] (cat) {$[A\mid\mathrm{SEP}\mid B]$};
+    \node[box, right=0.55cm of cat,
+          minimum width=2.5cm] (fus) {\textbf{Fusion}\\self-attn};
+    \node[box, right=0.55cm of fus,
+          minimum width=2.6cm] (pool) {\textbf{Pooling}\\mean $\rightarrow$ ?};
+    \node[box, right=0.55cm of pool] (sc) {Score};
+    \draw[arr] (s2a)--(cat);
+    \draw[arr] (s2b)--(cat);
+    \draw[arr] (cat)--(fus)--(pool)--(sc);
+    \node[above=0.2cm of fus, font=\bfseries\small] {Stage 2 - lokalnie};
+  \end{scope}
+\end{tikzpicture}
+\caption{Stage~1 por\'ownuje globalne wektory. Stage~2 najpierw wyr\'ownuje
+lokalne fragmenty (fusion), potem agreguje tokeny.}
+\label{fig:stages}
+\end{figure}
+
+%══════════════════════════════════════════════════════════════════════════════
+\section{Por\'ownanie}
+
+\begin{table}[ht]
+\centering
+\caption{Warianty eksperymentu.}
+\label{tab:variants}
+\begin{tabular}{@{}clp{8.2cm}@{}}
+\toprule
+\textbf{ID} & \textbf{Metoda} & \textbf{Opis} \\
+\midrule
+\textbf{BASE} &
+  Oryginalny Ridgeformer Stage~2 &
+  R\'owny \texttt{mean} po tokenach po fusion. \\
+\textbf{A} &
+  Learnable / attention pooling &
+  Uczona warstwa wag token\'ow (\texttt{AttentionPool}). \\
+\textbf{B} &
+  Gabor / quality-guided weighting &
+  Wagi z klasycznej mapy jako\'sci (Gabor / coherence), bez pe{\l}nego uczenia poolingu. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Wszystkie trzy warianty s\k{a} ewaluowane na tym samym datasecie i tym samym protokole.
+
+%══════════════════════════════════════════════════════════════════════════════
+\section{Wariant A - learnable / attention pooling}
+
+\subsection{Hipoteza}
+Zak{\l}ada si\k{e}, \.ze uczone wagi lokalnych fragment\'ow odcisku lepiej
+podkre\'slaj\k{a} czytelne grzbiety ni\.z r\'owna \'srednia, co powinno poprawi\'c
+dopasowanie contactless do contact-based.
+
+\subsection{Opis metody}
+Zmiana dotyczy wy{\l}\k{a}cznie Stage~2, ju\.z \textbf{po} fusion.
+Fusion najpierw wyr\'ownuje lokalne fragmenty obu obraz\'ow, nast\k{e}pnie
+zamiast bra\'c r\'own\k{a} \'sredni\k{a} wszystkich fragment\'ow, model uczy si\k{e},
+kt\'ore z nich s\k{a} wa\.niejsze, i sk{\l}ada z nich ko\'ncowy wektor
+dopasowania. Stage~1 oraz sama fusion pozostaj\k{a} bez zmian.
+
+Trenuje si\k{e} tylko t\k{e} now\k{a} warstw\k{e} wa\.zenia, reszta modelu jest
+zamro\.zona, aby r\'o\.znica wzgl\k{e}dem BASE wynika{\l}a w{\l}a\'snie z poolingu.
+
+%══════════════════════════════════════════════════════════════════════════════
+\section{Wariant B - Gabor / quality-guided weighting}
+
+\subsection{Hipoteza}
+Zak{\l}ada si\k{e}, \.ze lokalna jako\'s\'c grzbiet\'ow (filtry Gabor / sp\'ojno\'s\'c
+orientacji) jest lepszym lub por\'ownywalnym sygna{\l}em do wa\.zenia
+fragment\'ow ni\.z czysto uczone attention - zw{\l}aszcza na rozmazanym
+contactless.
+
+\subsection{Opis metody}
+R\'ownie\.z Stage~2, po fusion. Z obrazu liczy si\k{e} map\k{e} jako\'sci
+grzbiet\'ow i na jej podstawie wa\.zy si\k{e} lokalne fragmenty zamiast
+r\'ownej \'sredniej. Backbone i fusion pozostaj\k{a} zamro\.zone, wagi
+jako\'sci na start nie s\k{a} uczone - to klasyczny, deterministyczny
+baseline. Celem jest sprawdzenie, czy sygna{\l} z tradycyjnej analizy
+jako\'sci wystarczy, by poprawi\'c matching bez trenowania nowej warstwy.
+
+%══════════════════════════════════════════════════════════════════════════════
+\section{Ewaluacja}
+
+\subsection{Gotowe skrypty w repozytorium}
+\begin{table}[ht]
+\centering
+\caption{Skrypty ewaluacji.}
+\label{tab:eval-scripts}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Skrypt} & \textbf{Dataset} & \textbf{Stage} \\
+\midrule
+\texttt{hkpoly\_evaluation\_phase1.py} & HKPolyU & 1 \\
+\texttt{hkpoly\_evaluation\_phase2.py} & HKPolyU & 2 \textbf{(g{\l}\'owny)} \\
+\texttt{rb\_evaluation\_phase1.py} & RidgeBase & 1 \\
+\texttt{rb\_evaluation\_phase2.py} & RidgeBase & 2 \textbf{(g{\l}\'owny)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Zestaw por\'owna\'n}
+Por\'ownywane s\k{a} trzy warianty modelu (BASE, A, B), uruchamiane
+tymi samymi skryptami Stage~2, na tych samych parach testowych
+i z tymi samymi metrykami (EER, TAR@FAR):
+\begin{enumerate}[leftmargin=1.2em]
+  \item \textbf{BASE} - oryginalny Ridgeformer Stage~2 z r\'ownym
+        \texttt{mean}, checkpointy \texttt{phase2\_ft\_hkpoly.pt} /
+        \texttt{phase2\_scratch.pt}.
+  \item \textbf{A} - Ridgeformer Stage~2 z attention pooling,
+        checkpoint po finetune warstwy \texttt{AttentionPool}.
+  \item \textbf{B} - Ridgeformer Stage~2 z wa\.zeniem Gabor / quality-guided,
+        ten sam zamro\.zony backbone i fusion co w BASE.
+\end{enumerate}
+
+%══════════════════════════════════════════════════════════════════════════════
+\section{Hardware}
+
+\begin{itemize}[leftmargin=1.2em]
+  \item Lokalnie: GTX~1060 - ma{\l}y batch, g{\l}\'ownie finetune ma{\l}ej warstwy.
+  \item Start od checkpoint\'ow z \texttt{ridgeformer\_checkpoints/}.
+\end{itemize}
+
+\section{Definition of done}
+
+Eksperyment uznaje si\k{e} za domkni\k{e}ty, gdy:
+\begin{enumerate}[leftmargin=1.2em]
+  \item BASE odtworzony na tym samym skrypcie eval co A/B.
+  \item Werdykt: A / B / oba gorsze.
+\end{enumerate}
+
+%══════════════════════════════════════════════════════════════════════════════
+\begin{thebibliography}{9}
+\bibitem{ridgeformer2025}
+S.~Pandey, B.~Jawade, S.~Setlur,
+\textit{Ridgeformer: Multi-Stage Contrastive Training for Fine-Grained
+Cross-Domain Fingerprint Recognition},
+IEEE ICIP 2025.
+\url{https://arxiv.org/pdf/2506.01806}
+\end{thebibliography}
+
+\end{document}

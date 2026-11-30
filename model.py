@@ -13,6 +13,64 @@ import numpy as np
 from tqdm import tqdm
 from torch.utils.data.sampler import BatchSampler
 from gradient_reversal.module import GradientReversal
+from pooling import AttentionPool
+
+
+def load_checkpoint_flexible(model, checkpoint_path, map_location="cpu"):
+    """Load state_dict with strict=False and log missing/unexpected keys."""
+    checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
+    if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+        checkpoint = checkpoint["state_dict"]
+    missing, unexpected = model.load_state_dict(checkpoint, strict=False)
+    print(f"[load_checkpoint] path={checkpoint_path}")
+    print(f"[load_checkpoint] missing keys ({len(missing)}): {missing}")
+    print(f"[load_checkpoint] unexpected keys ({len(unexpected)}): {unexpected}")
+    return missing, unexpected
+
+
+def vit_token_sequence(vit, image):
+    """
+    Return full ViT token sequence [B, T, D] (CLS + patches), not pooled CLS.
+
+    timm's vit.forward / forward_features often returns only [B, D] (CLS).
+    Stage-2 fusion needs the full sequence (T=197 for patch16 224).
+    """
+    x = vit.patch_embed(image)
+    # Old timm (0.5): patch_embed -> [B, T, D]; newer may return NCHW
+    if x.ndim == 4:
+        x = x.flatten(2).transpose(1, 2)
+
+    if getattr(vit, "cls_token", None) is not None:
+        cls = vit.cls_token.expand(x.shape[0], -1, -1)
+        if getattr(vit, "dist_token", None) is not None:
+            x = torch.cat((cls, vit.dist_token.expand(x.shape[0], -1, -1), x), dim=1)
+        else:
+            x = torch.cat((cls, x), dim=1)
+
+    if hasattr(vit, "_pos_embed"):
+        x = vit._pos_embed(x)
+    elif getattr(vit, "pos_embed", None) is not None:
+        x = x + vit.pos_embed
+        x = vit.pos_drop(x) if hasattr(vit, "pos_drop") else x
+    else:
+        if hasattr(vit, "pos_drop"):
+            x = vit.pos_drop(x)
+
+    if hasattr(vit, "patch_drop"):
+        x = vit.patch_drop(x)
+    if hasattr(vit, "norm_pre"):
+        x = vit.norm_pre(x)
+
+    x = vit.blocks(x)
+    x = vit.norm(x)
+
+    if x.ndim != 3:
+        raise RuntimeError(
+            f"vit_token_sequence expected [B,T,D], got shape {tuple(x.shape)}. "
+            "Check timm version (project expects timm 0.5.0 wheel)."
+        )
+    return x
+
 
 class SwinModel(nn.Module):
     def __init__(self):
@@ -132,6 +190,8 @@ class SwinModel_Fusion(nn.Module):
         self.linear_cl          = nn.Sequential(nn.Linear(1024, 1024),
                                        nn.ReLU(),
                                        nn.Linear(1024, 1024))
+        # Replaces equal mean() after fusion — shared for both fingerprint halves
+        self.attention_pool     = AttentionPool(self.feature_dim)
         
     def load_pretrained_models(self, swin_cl_path, fusion_ckpt_path):
         swin_cl_state_dict = torch.load(swin_cl_path)
@@ -171,15 +231,13 @@ class SwinModel_Fusion(nn.Module):
         return _output
 
     def combine_features(self, fingerprint_1_tokens, fingerprint_2_tokens):
-        # This function takes a pair of embeddings [B, 49, 1024], [B, 49, 1024] and returns a B logit scores [B]
-        # fingerprint_1_tokens        = self.linear_cl(fingerprint_1_tokens)
-        # fingerprint_2_tokens        = self.linear_cl(fingerprint_2_tokens)
+        # Pair of token sequences -> similarities, distances (weighted pool instead of mean)
         batch_size                  = fingerprint_1_tokens.shape[0]
         sep_token                   = self.sep_token.repeat(batch_size, 1, 1)
         combine_features            = torch.cat((fingerprint_1_tokens, sep_token, fingerprint_2_tokens), dim=1)            
-        fused_match_representation  = self.fusion(combine_features) 
-        fingerprint_1 = fused_match_representation[:,:197,:].mean(dim=1)
-        fingerprint_2 = fused_match_representation[:,198:,:].mean(dim=1)
+        fused_match_representation  = self.fusion(combine_features)
+        fingerprint_1, _ = self.attention_pool(fused_match_representation[:, :197, :])
+        fingerprint_2, _ = self.attention_pool(fused_match_representation[:, 198:, :])
 
         fingerprint_1_norm = self.l2_norm(fingerprint_1)
         fingerprint_2_norm = self.l2_norm(fingerprint_2)
@@ -193,15 +251,18 @@ class SwinModel_Fusion(nn.Module):
         return similarities, distances
     
     def get_tokens(self, image, ftype):
-        swin   = self.swin_cl
-        tokens = swin(image)
-        return tokens
+        return vit_token_sequence(self.swin_cl, image)
 
     def freeze_backbone(self):
         for param in self.swin_cl.parameters():
             param.requires_grad = False
 
+    def freeze_for_attn_pooling(self):
+        """Freeze everything except AttentionPool (ViT, fusion, SEP, ...)."""
+        for name, param in self.named_parameters():
+            param.requires_grad = name.startswith("attention_pool")
+
     def forward(self, x_cl, x_cb):
-        x_cl_tokens = self.swin_cl(x_cl)
-        x_cb_tokens = self.swin_cl(x_cb)
+        x_cl_tokens = vit_token_sequence(self.swin_cl, x_cl)
+        x_cb_tokens = vit_token_sequence(self.swin_cl, x_cb)
         return x_cl_tokens, x_cb_tokens

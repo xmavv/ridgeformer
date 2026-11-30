@@ -15,8 +15,14 @@ import random
 import warnings
 import os
 import json
+from pathlib import Path
 from PIL import Image
 warnings.filterwarnings("ignore")
+
+
+def _path_parts(filename):
+    """Windows-safe path parts (JSON may use / or \\)."""
+    return Path(filename).as_posix().split("/")
 
 def cropping_preprocess(image):
     non_zero_pixels = np.where(image != 255)
@@ -123,11 +129,11 @@ class hktest(Dataset):
         self.label_id_to_contactbased = dict()
         
         for filename in self.allfiles["contactless"]:
-            id = filename.split("/")[-3]
+            id = _path_parts(filename)[-3]
             self.all_labels.append(self.label_id_mapping.index(id))
 
         for filename in self.allfiles["contactbased"]:
-            id = filename.split("/")[-3]
+            id = _path_parts(filename)[-3]
             id = self.label_id_mapping.index(id)
             if (id in self.label_id_to_contactbased):
                 self.label_id_to_contactbased[id].append(filename)

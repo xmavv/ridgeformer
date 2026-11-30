@@ -17,6 +17,12 @@ import json
 warnings.filterwarnings("ignore")
 from torchvision.utils import save_image
 from PIL import Image
+from pathlib import Path
+
+
+def _path_parts(filename):
+    return Path(filename).as_posix().split("/")
+
 
 def cropping_preprocess(image):
     non_zero_pixels = np.where(image != 255)
@@ -125,29 +131,31 @@ class Combined_original(Dataset):
         self.all_datasets_id = list()
         
         for filename in self.allfiles["contactless"]:
-            if filename.split("/")[-4].lower() == 'ridgebase':
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-2].split("_")[2].lower()+"_"+filename.split("/")[-2].split("_")[4].lower()+"_"+filename.split("/")[-4].lower()
+            parts = _path_parts(filename)
+            if parts[-4].lower() == 'ridgebase':
+                id = parts[-3]+"_"+parts[-2].split("_")[2].lower()+"_"+parts[-2].split("_")[4].lower()+"_"+parts[-4].lower()
                 self.all_datasets_id.append(0)
-            elif filename.split("/")[-5] in ['ISPFDv2_colorback','ISPFDv2_blackback']:
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-2]+"_"+filename.split("/")[-5].lower()
+            elif parts[-5] in ['ISPFDv2_colorback','ISPFDv2_blackback']:
+                id = parts[-3]+"_"+parts[-2]+"_"+parts[-5].lower()
                 self.all_datasets_id.append(1)
-            elif filename.split("/")[-4].lower() == 'hkpolyu':
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-4].lower()
+            elif parts[-4].lower() == 'hkpolyu':
+                id = parts[-3]+"_"+parts[-4].lower()
                 self.all_datasets_id.append(2)
             else:
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-2]+"_"+filename.split("/")[-4].lower()
+                id = parts[-3]+"_"+parts[-2]+"_"+parts[-4].lower()
                 self.all_datasets_id.append(3)
             self.all_labels.append(self.label_id_mapping.index(id))
 
         for filename in self.allfiles["contactbased"]:
-            if filename.split("/")[-4].lower() == 'ridgebase':
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-2].split("_")[2].lower()+"_"+filename.split("/")[-2].split("_")[4].lower()+"_"+filename.split("/")[-4].lower()
-            elif filename.split("/")[-5] in ['ISPFDv2_colorback','ISPFDv2_blackback']:
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-2]+"_"+filename.split("/")[-5].lower()
-            elif filename.split("/")[-4].lower() == 'hkpolyu':
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-4].lower()
+            parts = _path_parts(filename)
+            if parts[-4].lower() == 'ridgebase':
+                id = parts[-3]+"_"+parts[-2].split("_")[2].lower()+"_"+parts[-2].split("_")[4].lower()+"_"+parts[-4].lower()
+            elif parts[-5] in ['ISPFDv2_colorback','ISPFDv2_blackback']:
+                id = parts[-3]+"_"+parts[-2]+"_"+parts[-5].lower()
+            elif parts[-4].lower() == 'hkpolyu':
+                id = parts[-3]+"_"+parts[-4].lower()
             else:
-                id = filename.split("/")[-3]+"_"+filename.split("/")[-2]+"_"+filename.split("/")[-4].lower()
+                id = parts[-3]+"_"+parts[-2]+"_"+parts[-4].lower()
             id = self.label_id_mapping.index(id)
             if (id in self.label_id_to_contactbased):
                 self.label_id_to_contactbased[id].append(filename)
@@ -172,8 +180,10 @@ class Combined_original(Dataset):
         else:
             contactbased_filename = self.label_id_to_contactbased[label][idx % len(self.label_id_to_contactbased[label])]
         
+        parts = _path_parts(contactless_filename)
+
         # reading image
-        if contactless_filename.split("/")[-4].lower() == 'hkpolyu':
+        if parts[-4].lower() == 'hkpolyu':
             contactless_sample = Image.open(contactless_filename)
             contactless_sample = contactless_sample.convert("RGB")
             contactbased_sample = cv2.imread(contactbased_filename)
@@ -183,22 +193,22 @@ class Combined_original(Dataset):
             contactbased_sample = cv2.imread(contactbased_filename)
 
         # flipping
-        if contactless_filename.split("/")[-4].lower() == 'ridgebase':
-            hand  = contactless_filename.split("/")[-2].split("_")[2].lower()
+        if parts[-4].lower() == 'ridgebase':
+            hand  = parts[-2].split("_")[2].lower()
             if hand == "right":
                 contactless_sample = cv2.rotate(contactless_sample, cv2.ROTATE_90_CLOCKWISE)
                 contactless_sample = cv2.flip(contactless_sample, 1)
             else:
                 contactless_sample = cv2.rotate(contactless_sample, cv2.ROTATE_90_COUNTERCLOCKWISE)
                 contactless_sample = cv2.flip(contactless_sample, 1)
-        elif contactless_filename.split("/")[-4].lower() in ['hkpolyu'] and self.split != 'train':
+        elif parts[-4].lower() in ['hkpolyu'] and self.split != 'train':
             contactless_sample = cv2.flip(contactless_sample, 1)
-        elif contactless_filename.split("/")[-4] == 'ISPFDv1_blackback' or contactless_filename.split("/")[-4] == 'ISPFDv1_colorback': # for the consistency of combined data
+        elif parts[-4] == 'ISPFDv1_blackback' or parts[-4] == 'ISPFDv1_colorback': # for the consistency of combined data
             contactless_sample = cv2.rotate(contactless_sample, cv2.ROTATE_90_CLOCKWISE)
             contactbased_sample = cv2.rotate(contactbased_sample, cv2.ROTATE_90_CLOCKWISE)
         
         # transformations for image
-        if contactless_filename.split("/")[-4].lower() == 'ridgebase':   # done
+        if parts[-4].lower() == 'ridgebase':   # done
             category_cb = 0
             category_cl = 1
             self.transform = transforms.Compose([
@@ -211,7 +221,7 @@ class Combined_original(Dataset):
                     ])
             contactless_sample  = self.transform(contactless_sample)
             contactbased_sample = self.transform(contactbased_sample)
-        elif contactless_filename.split("/")[-5] in ['ISPFDv2_blackback']:   # done
+        elif len(parts) >= 5 and parts[-5] in ['ISPFDv2_blackback']:   # done
             category_cb = 2
             category_cl = 3
             self.transform = transforms.Compose([
@@ -225,7 +235,7 @@ class Combined_original(Dataset):
             contactless_sample  = transforms.functional.adjust_brightness(contactless_sample,brightness_factor = 0.1)
             contactless_sample  = transforms.functional.autocontrast(contactless_sample)
             contactbased_sample = self.transform(contactbased_sample)
-        elif contactless_filename.split("/")[-4].lower() == 'hkpolyu':
+        elif parts[-4].lower() == 'hkpolyu':
             category_cb = 4
             category_cl = 5
             self.transform = transforms.Compose([
@@ -239,7 +249,7 @@ class Combined_original(Dataset):
             contactless_sample  = transforms.functional.adjust_brightness(contactless_sample,brightness_factor = 0.4)
             contactless_sample  = transforms.functional.autocontrast(contactless_sample)
             contactbased_sample = self.transform(contactbased_sample)
-        elif contactless_filename.split("/")[-5] in ['ISPFDv2_colorback']:   # done
+        elif len(parts) >= 5 and parts[-5] in ['ISPFDv2_colorback']:   # done
             category_cb = 2
             category_cl = 3
             self.transform = transforms.Compose([
@@ -253,7 +263,7 @@ class Combined_original(Dataset):
             contactless_sample  = transforms.functional.adjust_brightness(contactless_sample,brightness_factor = 0.4)
             contactless_sample  = transforms.functional.autocontrast(contactless_sample)
             contactbased_sample = self.transform(contactbased_sample)
-        elif contactless_filename.split("/")[-4] == 'ISPFDv1_blackback':  # done
+        elif parts[-4] == 'ISPFDv1_blackback':  # done
             category_cb = 6
             category_cl = 7
             self.transform = transforms.Compose([
