@@ -192,7 +192,16 @@ class SwinModel_Fusion(nn.Module):
                                        nn.Linear(1024, 1024))
         # Replaces equal mean() after fusion — shared for both fingerprint halves
         self.attention_pool     = AttentionPool(self.feature_dim)
-        
+        # "mean" = original Ridgeformer BASE; "attention" = weighted AttentionPool
+        self.pooling_mode       = "attention"
+
+    def set_pooling_mode(self, mode: str):
+        mode = mode.lower().strip()
+        if mode not in ("mean", "attention"):
+            raise ValueError(f"pooling_mode must be 'mean' or 'attention', got {mode!r}")
+        self.pooling_mode = mode
+        print(f"[SwinModel_Fusion] pooling_mode={self.pooling_mode}")
+
     def load_pretrained_models(self, swin_cl_path, fusion_ckpt_path):
         swin_cl_state_dict = torch.load(swin_cl_path)
         new_dict = {}
@@ -231,17 +240,24 @@ class SwinModel_Fusion(nn.Module):
         return _output
 
     def combine_features(self, fingerprint_1_tokens, fingerprint_2_tokens):
-        # Pair of token sequences -> similarities, distances (weighted pool instead of mean)
+        # Pair of token sequences -> similarities, distances
         batch_size                  = fingerprint_1_tokens.shape[0]
         sep_token                   = self.sep_token.repeat(batch_size, 1, 1)
-        combine_features            = torch.cat((fingerprint_1_tokens, sep_token, fingerprint_2_tokens), dim=1)            
+        combine_features            = torch.cat((fingerprint_1_tokens, sep_token, fingerprint_2_tokens), dim=1)
         fused_match_representation  = self.fusion(combine_features)
-        fingerprint_1, _ = self.attention_pool(fused_match_representation[:, :197, :])
-        fingerprint_2, _ = self.attention_pool(fused_match_representation[:, 198:, :])
+        tok_1 = fused_match_representation[:, :197, :]
+        tok_2 = fused_match_representation[:, 198:, :]
+        if self.pooling_mode == "mean":
+            # Original Ridgeformer Stage-2 BASE
+            fingerprint_1 = tok_1.mean(dim=1)
+            fingerprint_2 = tok_2.mean(dim=1)
+        else:
+            fingerprint_1, _ = self.attention_pool(tok_1)
+            fingerprint_2, _ = self.attention_pool(tok_2)
 
         fingerprint_1_norm = self.l2_norm(fingerprint_1)
         fingerprint_2_norm = self.l2_norm(fingerprint_2)
-        
+
         similarities = torch.sum(fingerprint_1_norm * fingerprint_2_norm, axis=1)
 
         differences  = fingerprint_1 - fingerprint_2
