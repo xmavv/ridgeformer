@@ -78,74 +78,57 @@ def subset_dataset(dataset, max_samples, seed):
     n = len(dataset)
     if max_samples is None or max_samples <= 0 or max_samples >= n:
         print(f"Using full test set: N={n}")
-        return dataset
+        return dataset, n
     rng = np.random.default_rng(seed)
     idx = np.sort(rng.choice(n, size=max_samples, replace=False)).tolist()
-    print(f"Subsample test: N={max_samples}/{n} (seed={seed}) — use SAME flags for BASE and A")
-    return Subset(dataset, idx)
+    print(f"Subsample test: N={max_samples}/{n} (seed={seed})")
+    return Subset(dataset, idx), n
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="HKPolyU Phase 2 evaluation (attention pooling)")
-    parser.add_argument(
-        "--checkpoint",
-        type=str,
-        default="ridgeformer_checkpoints/exp_attn_pooling_best.pt",
-        help="Path to checkpoint (official phase2 or your exp_attn_pooling_*.pt)",
-    )
-    parser.add_argument("--batch-size", type=int, default=2)
-    parser.add_argument(
-        "--shard-size",
-        type=int,
-        default=4,
-        help="Pairwise shard (lower = less VRAM; higher = fewer launches, often faster)",
-    )
-    parser.add_argument(
-        "--max-samples",
-        type=int,
-        default=48,
-        help="Subsample N probes for faster N×N scoring (0 = full set). Default 48 ≈ ~1h on GTX 1060 3GB.",
-    )
-    parser.add_argument(
-        "--subset-seed",
-        type=int,
-        default=42,
-        help="Seed for --max-samples (must match when comparing BASE vs A)",
-    )
-    parser.add_argument(
-        "--pooling",
-        type=str,
-        choices=["mean", "attention"],
-        default="attention",
-        help="mean = original Ridgeformer BASE (no AttentionPool); attention = weighted pooling",
-    )
-    args = parser.parse_args()
+def run_eval(
+    checkpoint,
+    pooling="attention",
+    max_samples=48,
+    subset_seed=42,
+    batch_size=2,
+    shard_size=4,
+    device=None,
+    data=None,
+    full_n=None,
+):
+    """
+    Run one HKPoly Phase-2 eval. Returns metrics dict (values in %).
+    Pass shared `data` (already subsetted) to compare BASE vs A on identical probes.
+    """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    data = hktest(split="test")
-    print(f"Test set size (full): {len(data)}")
-    if len(data) == 0:
-        raise RuntimeError("hkpolyu_test.json dał pusty dataset — odpal ponownie prepare_hkpolyu_split.py")
-    data = subset_dataset(data, args.max_samples, args.subset_seed)
+    own_data = data is None
+    if own_data:
+        data = hktest(split="test")
+        print(f"Test set size (full): {len(data)}")
+        if len(data) == 0:
+            raise RuntimeError("hkpolyu_test.json dał pusty dataset")
+        data, full_n = subset_dataset(data, max_samples, subset_seed)
 
     dataloader = torch.utils.data.DataLoader(
-        data, batch_size=args.batch_size, num_workers=0, pin_memory=torch.cuda.is_available()
+        data, batch_size=batch_size, num_workers=0, pin_memory=torch.cuda.is_available()
     )
     model = Model().to(device)
-    model.set_pooling_mode(args.pooling)
-    missing, _ = load_checkpoint_flexible(model, args.checkpoint, map_location="cpu")
-    if args.pooling == "mean":
-        print("[note] BASE mode: equal mean after fusion (AttentionPool weights ignored).")
+    model.set_pooling_mode(pooling)
+    missing, _ = load_checkpoint_flexible(model, checkpoint, map_location="cpu")
+    if pooling == "mean":
+        print("[note] BASE mode: equal mean after fusion (AttentionPool ignored).")
     elif any("attention_pool" in k for k in missing):
         print(
             "[note] Checkpoint has no AttentionPool weights — "
-            "pool layer stays randomly initialized. Train A first, or use --pooling mean for BASE."
+            "pool stays randomly initialized."
         )
     model.eval()
 
     cl_feats, cb_feats, cl_labels, cb_labels = [], [], [], []
     with torch.no_grad():
-        for (x_cl, x_cb, label) in tqdm(dataloader, desc="extract tokens"):
+        for (x_cl, x_cb, label) in tqdm(dataloader, desc=f"extract tokens [{pooling}]"):
             x_cl, x_cb = x_cl.to(device), x_cb.to(device)
             cl_feats.append(model.get_tokens(x_cl, "contactless").detach().cpu())
             cb_feats.append(model.get_tokens(x_cb, "contactbased").detach().cpu())
@@ -158,28 +141,82 @@ if __name__ == "__main__":
     print(f"Tokens: CL={sum(t.shape[0] for t in cl_feats)}  CB={sum(t.shape[0] for t in cb_feats)}")
 
     scores_mat = get_fused_cross_score_matrix(
-        model, cl_feats, cb_feats, device=device, shard_size=args.shard_size
+        model, cl_feats, cb_feats, device=device, shard_size=shard_size
     )
     scores = scores_mat.cpu().numpy().flatten().tolist()
     labels = torch.eq(cl_label.view(-1, 1) - cb_label.view(1, -1), 0.0).flatten().tolist()
 
     fpr, tpr, _ = roc_curve(labels, scores, drop_intermediate=True)
-    tar_far_102 = _tar_at_far(fpr, tpr, 0.01)
-    tar_far_103 = _tar_at_far(fpr, tpr, 0.001)
-    tar_far_104 = _tar_at_far(fpr, tpr, 0.0001)
     fnr = 1 - tpr
-    EER = fpr[np.nanargmin(np.absolute(fnr - fpr))]
-    roc_auc = auc(fpr, tpr)
-
-    print(f"checkpoint={args.checkpoint}")
-    print(f"pooling={args.pooling}")
-    print(f"subset: max_samples={args.max_samples} seed={args.subset_seed}")
-    print(f"ROCAUC for CB2CL: {roc_auc * 100} %")
-    print(f"EER for CB2CL: {EER * 100} %")
-    print(f"TAR@FAR=10^-2 for CB2CL: {tar_far_102 * 100} %")
-    print(f"TAR@FAR=10^-3 for CB2CL: {tar_far_103 * 100} %")
-    print(f"TAR@FAR=10^-4 for CB2CL: {tar_far_104 * 100} %")
+    eer = float(fpr[np.nanargmin(np.absolute(fnr - fpr))] * 100)
+    roc_auc = float(auc(fpr, tpr) * 100)
+    metrics = {
+        "checkpoint": checkpoint,
+        "pooling": pooling,
+        "n_eval": int(cl_label.shape[0]),
+        "full_n": int(full_n) if full_n is not None else int(cl_label.shape[0]),
+        "max_samples": max_samples,
+        "subset_seed": subset_seed,
+        "rocauc": roc_auc,
+        "eer": eer,
+        "tar_far_1e-2": _tar_at_far(fpr, tpr, 0.01) * 100,
+        "tar_far_1e-3": _tar_at_far(fpr, tpr, 0.001) * 100,
+        "tar_far_1e-4": _tar_at_far(fpr, tpr, 0.0001) * 100,
+    }
     k_cap = int(cl_label.shape[0])
     for k in (1, 10, 50, 100):
         if k <= k_cap:
-            print(f"R@{k} for CB2CL: {compute_recall_at_k(scores_mat, cl_label, cb_label, k) * 100} %")
+            metrics[f"r{k}"] = float(compute_recall_at_k(scores_mat, cl_label, cb_label, k) * 100)
+
+    # free GPU before next run
+    del model, cl_feats, cb_feats, scores_mat
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return metrics
+
+
+def print_metrics(metrics):
+    print(f"checkpoint={metrics['checkpoint']}")
+    print(f"pooling={metrics['pooling']}")
+    print(
+        f"subset: N_eval={metrics['n_eval']} / full={metrics['full_n']} "
+        f"(max_samples={metrics['max_samples']}, seed={metrics['subset_seed']})"
+    )
+    print(f"ROCAUC for CB2CL: {metrics['rocauc']} %")
+    print(f"EER for CB2CL: {metrics['eer']} %")
+    print(f"TAR@FAR=10^-2 for CB2CL: {metrics['tar_far_1e-2']} %")
+    print(f"TAR@FAR=10^-3 for CB2CL: {metrics['tar_far_1e-3']} %")
+    print(f"TAR@FAR=10^-4 for CB2CL: {metrics['tar_far_1e-4']} %")
+    for k in (1, 10, 50, 100):
+        key = f"r{k}"
+        if key in metrics:
+            print(f"R@{k} for CB2CL: {metrics[key]} %")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="HKPolyU Phase 2 evaluation")
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default="ridgeformer_checkpoints/exp_attn_pooling_best.pt",
+    )
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--shard-size", type=int, default=4)
+    parser.add_argument("--max-samples", type=int, default=48)
+    parser.add_argument("--subset-seed", type=int, default=42)
+    parser.add_argument(
+        "--pooling",
+        type=str,
+        choices=["mean", "attention"],
+        default="attention",
+    )
+    args = parser.parse_args()
+    metrics = run_eval(
+        checkpoint=args.checkpoint,
+        pooling=args.pooling,
+        max_samples=args.max_samples,
+        subset_seed=args.subset_seed,
+        batch_size=args.batch_size,
+        shard_size=args.shard_size,
+    )
+    print_metrics(metrics)
