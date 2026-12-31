@@ -14,6 +14,7 @@ from tqdm import tqdm
 from torch.utils.data.sampler import BatchSampler
 from gradient_reversal.module import GradientReversal
 from pooling import AttentionPool
+from quality_maps import weighted_pool
 
 
 def load_checkpoint_flexible(model, checkpoint_path, map_location="cpu"):
@@ -192,13 +193,15 @@ class SwinModel_Fusion(nn.Module):
                                        nn.Linear(1024, 1024))
         # Replaces equal mean() after fusion — shared for both fingerprint halves
         self.attention_pool     = AttentionPool(self.feature_dim)
-        # "mean" = original Ridgeformer BASE; "attention" = weighted AttentionPool
+        # "mean" = BASE; "attention" = learned A; "gabor" = quality-guided B
         self.pooling_mode       = "attention"
 
     def set_pooling_mode(self, mode: str):
         mode = mode.lower().strip()
-        if mode not in ("mean", "attention"):
-            raise ValueError(f"pooling_mode must be 'mean' or 'attention', got {mode!r}")
+        if mode not in ("mean", "attention", "gabor"):
+            raise ValueError(
+                f"pooling_mode must be 'mean', 'attention' or 'gabor', got {mode!r}"
+            )
         self.pooling_mode = mode
         print(f"[SwinModel_Fusion] pooling_mode={self.pooling_mode}")
 
@@ -239,7 +242,13 @@ class SwinModel_Fusion(nn.Module):
         _output    = torch.div(input, norm.view(-1, 1).expand_as(input))
         return _output
 
-    def combine_features(self, fingerprint_1_tokens, fingerprint_2_tokens):
+    def combine_features(
+        self,
+        fingerprint_1_tokens,
+        fingerprint_2_tokens,
+        weights_1=None,
+        weights_2=None,
+    ):
         # Pair of token sequences -> similarities, distances
         batch_size                  = fingerprint_1_tokens.shape[0]
         sep_token                   = self.sep_token.repeat(batch_size, 1, 1)
@@ -251,6 +260,11 @@ class SwinModel_Fusion(nn.Module):
             # Original Ridgeformer Stage-2 BASE
             fingerprint_1 = tok_1.mean(dim=1)
             fingerprint_2 = tok_2.mean(dim=1)
+        elif self.pooling_mode == "gabor":
+            if weights_1 is None or weights_2 is None:
+                raise RuntimeError("pooling_mode=gabor requires Gabor weights for both fingerprints")
+            fingerprint_1 = weighted_pool(tok_1, weights_1.to(tok_1.device))
+            fingerprint_2 = weighted_pool(tok_2, weights_2.to(tok_2.device))
         else:
             fingerprint_1, _ = self.attention_pool(tok_1)
             fingerprint_2, _ = self.attention_pool(tok_2)

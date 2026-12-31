@@ -1,8 +1,8 @@
 """
-Run BASE (mean) vs A (attention) on the SAME HKPoly test subset and print a comparison.
+Run BASE (mean) vs A (attention) vs B (Gabor) on the SAME HKPoly test subset.
 
 Example:
-  python compare_pooling_hkpoly.py --n 96 --subset-seed 42 ^
+  python compare_pooling_hkpoly.py --n 0 --subset-seed 42 ^
     --base-checkpoint ridgeformer_checkpoints/phase2_ft_hkpoly.pt ^
     --attn-checkpoint ridgeformer_checkpoints/exp_attn_pooling_ep10.pt
 """
@@ -18,95 +18,74 @@ from datasets.hkpoly_test import hktest
 from hkpoly_evaluation_phase2 import print_metrics, run_eval, subset_dataset
 
 
+ROWS = [
+    ("ROCAUC ↑", "rocauc", False),
+    ("EER ↓", "eer", True),
+    ("TAR@1e-2 ↑", "tar_far_1e-2", False),
+    ("TAR@1e-3 ↑", "tar_far_1e-3", False),
+    ("TAR@1e-4 ↑", "tar_far_1e-4", False),
+    ("R@1 ↑", "r1", False),
+    ("R@10 ↑", "r10", False),
+    ("R@50 ↑", "r50", False),
+    ("R@100 ↑", "r100", False),
+]
+
+
 def _fmt(x):
-    if x is None or (isinstance(x, float) and (x != x)):  # NaN
+    if x is None or (isinstance(x, float) and (x != x)):
         return "n/a"
     return f"{x:.4f}"
 
 
-def _winner(metric, base_v, attn_v, lower_is_better):
-    if base_v is None or attn_v is None:
+def _best_name(values, lower_is_better):
+    items = [(k, v) for k, v in values.items() if v is not None]
+    if not items:
         return "?"
-    if abs(base_v - attn_v) < 1e-6:
-        return "remis"
-    if lower_is_better:
-        return "BASE" if base_v < attn_v else "A"
-    return "A" if attn_v > base_v else "BASE"
+    best = min(v for _, v in items) if lower_is_better else max(v for _, v in items)
+    winners = [k for k, v in items if abs(v - best) < 1e-6]
+    return "remis" if len(winners) > 1 else winners[0]
 
 
-def compare(base: dict, attn: dict) -> str:
-    rows = [
-        ("ROCAUC ↑", "rocauc", False),
-        ("EER ↓", "eer", True),
-        ("TAR@1e-2 ↑", "tar_far_1e-2", False),
-        ("TAR@1e-3 ↑", "tar_far_1e-3", False),
-        ("TAR@1e-4 ↑", "tar_far_1e-4", False),
-        ("R@1 ↑", "r1", False),
-        ("R@10 ↑", "r10", False),
-        ("R@50 ↑", "r50", False),
-        ("R@100 ↑", "r100", False),
-    ]
-    lines = []
-    lines.append("")
-    lines.append("=" * 72)
-    lines.append("PORÓWNANIE  BASE (mean)  vs  A (attention)")
+def compare_many(results: dict) -> str:
+    names = list(results.keys())
+    lines = ["", "=" * 88, "PORÓWNANIE  " + "  vs  ".join(names)]
+    ref = next(iter(results.values()))
     lines.append(
-        f"N_eval={base['n_eval']} / full={base['full_n']}  "
-        f"seed={base['subset_seed']}  (ten sam subset)"
+        f"N_eval={ref['n_eval']} / full={ref['full_n']}  "
+        f"seed={ref['subset_seed']}  (ten sam subset)"
     )
-    lines.append(f"BASE ckpt: {base['checkpoint']}")
-    lines.append(f"A    ckpt: {attn['checkpoint']}")
-    lines.append("-" * 72)
-    lines.append(f"{'metryka':<14} {'BASE':>12} {'A':>12} {'Δ(A-BASE)':>12} {'wygrywa':>10}")
-    lines.append("-" * 72)
+    for name, metrics in results.items():
+        lines.append(f"{name:<6} ckpt: {metrics['checkpoint']}  pooling={metrics['pooling']}")
+    lines.append("-" * 88)
+    header = f"{'metryka':<14}" + "".join(f"{n:>12}" for n in names) + f"{'wygrywa':>10}"
+    lines.append(header)
+    lines.append("-" * 88)
 
-    score_a = 0
-    score_base = 0
-    for name, key, lower_better in rows:
-        if key not in base and key not in attn:
+    for label, key, lower_better in ROWS:
+        vals = {n: results[n].get(key) for n in names}
+        if all(v is None for v in vals.values()):
             continue
-        b = base.get(key)
-        a = attn.get(key)
-        if b is None or a is None:
-            continue
-        delta = a - b
-        win = _winner(key, b, a, lower_better)
-        if win == "A":
-            score_a += 1
-        elif win == "BASE":
-            score_base += 1
-        lines.append(
-            f"{name:<14} {_fmt(b):>12} {_fmt(a):>12} {delta:>+12.4f} {win:>10}"
-        )
+        win = _best_name(vals, lower_better)
+        row = f"{label:<14}" + "".join(f"{_fmt(vals[n]):>12}" for n in names) + f"{win:>10}"
+        lines.append(row)
 
-    lines.append("-" * 72)
-    # Primary verdict: EER then TAR@1e-2
-    eer_win = _winner("eer", base.get("eer"), attn.get("eer"), True)
-    tar_win = _winner("tar", base.get("tar_far_1e-2"), attn.get("tar_far_1e-2"), False)
+    lines.append("-" * 88)
+    eer_win = _best_name({n: results[n].get("eer") for n in names}, True)
+    tar_win = _best_name({n: results[n].get("tar_far_1e-2") for n in names}, False)
     if eer_win == "remis" and tar_win == "remis":
-        verdict = "REMIS — brak istotnej różnicy na tym N (patrz EER/TAR)."
-    elif eer_win == "A" or (eer_win == "remis" and tar_win == "A"):
-        verdict = "A lepsze (głównie EER/TAR@1e-2)."
-    elif eer_win == "BASE" or (eer_win == "remis" and tar_win == "BASE"):
-        verdict = "BASE lepsze (głównie EER/TAR@1e-2)."
+        verdict = "REMIS — brak wyraźnej różnicy na EER/TAR@1e-2."
+    elif eer_win == tar_win:
+        verdict = f"{eer_win} lepsze (EER i TAR@1e-2)."
     else:
-        verdict = f"Mieszane (EER→{eer_win}, TAR@1e-2→{tar_win}); metryki {score_base}:{score_a} (BASE:A)."
-
+        verdict = f"Mieszane: EER→{eer_win}, TAR@1e-2→{tar_win}."
     lines.append(f"Werdykt: {verdict}")
-    lines.append("=" * 72)
+    lines.append("=" * 88)
     return "\n".join(lines)
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Compare BASE mean vs attention pooling on HKPoly")
-    p.add_argument(
-        "--n",
-        "--max-samples",
-        dest="n",
-        type=int,
-        default=96,
-        help="Test subset size N (0 = full test set). Same N for BASE and A.",
-    )
+    p = argparse.ArgumentParser(description="Compare BASE / A / B pooling on HKPoly")
+    p.add_argument("--n", "--max-samples", dest="n", type=int, default=96)
     p.add_argument("--subset-seed", type=int, default=42)
     p.add_argument(
         "--base-checkpoint",
@@ -117,16 +96,12 @@ def parse_args():
         "--attn-checkpoint",
         type=str,
         default="ridgeformer_checkpoints/exp_attn_pooling_best.pt",
-        help="Falls back to ep10 if best missing — pass explicitly if needed.",
     )
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--shard-size", type=int, default=4)
-    p.add_argument(
-        "--out-json",
-        type=str,
-        default="docs/compare_pooling_last.json",
-        help="Where to save raw metrics JSON",
-    )
+    p.add_argument("--skip-attn", action="store_true", help="Compare only BASE vs B")
+    p.add_argument("--skip-gabor", action="store_true", help="Compare only BASE vs A")
+    p.add_argument("--out-json", type=str, default="docs/compare_pooling_last.json")
     return p.parse_args()
 
 
@@ -134,12 +109,10 @@ def resolve_attn_ckpt(path: str) -> str:
     p = Path(path)
     if p.is_file():
         return str(p)
-    # common fallback when training used --eval-every 0
     alt = Path("ridgeformer_checkpoints/exp_attn_pooling_ep10.pt")
     if alt.is_file():
         print(f"[warn] {path} not found — using {alt}")
         return str(alt)
-    # any ep*.pt
     cands = sorted(Path("ridgeformer_checkpoints").glob("exp_attn_pooling_ep*.pt"))
     if cands:
         print(f"[warn] {path} not found — using {cands[-1]}")
@@ -164,45 +137,45 @@ def main():
         args.n = 0
 
     data, _ = subset_dataset(full, args.n, args.subset_seed)
-    n_eval = len(data)
-    print(f"Comparing on N_eval={n_eval} / full={full_n} (seed={args.subset_seed})")
+    print(f"Comparing on N_eval={len(data)} / full={full_n} (seed={args.subset_seed})")
 
-    attn_ckpt = resolve_attn_ckpt(args.attn_checkpoint)
+    common = dict(
+        max_samples=args.n,
+        subset_seed=args.subset_seed,
+        batch_size=args.batch_size,
+        shard_size=args.shard_size,
+        device=device,
+        data=data,
+        full_n=full_n,
+    )
 
+    results = {}
     print("\n>>> BASE (pooling=mean)")
-    base = run_eval(
-        checkpoint=args.base_checkpoint,
-        pooling="mean",
-        max_samples=args.n,
-        subset_seed=args.subset_seed,
-        batch_size=args.batch_size,
-        shard_size=args.shard_size,
-        device=device,
-        data=data,
-        full_n=full_n,
+    results["BASE"] = run_eval(
+        checkpoint=args.base_checkpoint, pooling="mean", **common
     )
-    print_metrics(base)
+    print_metrics(results["BASE"])
 
-    print("\n>>> A (pooling=attention)")
-    attn = run_eval(
-        checkpoint=attn_ckpt,
-        pooling="attention",
-        max_samples=args.n,
-        subset_seed=args.subset_seed,
-        batch_size=args.batch_size,
-        shard_size=args.shard_size,
-        device=device,
-        data=data,
-        full_n=full_n,
-    )
-    print_metrics(attn)
+    if not args.skip_attn:
+        attn_ckpt = resolve_attn_ckpt(args.attn_checkpoint)
+        print("\n>>> A (pooling=attention)")
+        results["A"] = run_eval(checkpoint=attn_ckpt, pooling="attention", **common)
+        print_metrics(results["A"])
 
-    report = compare(base, attn)
+    if not args.skip_gabor:
+        print("\n>>> B (pooling=gabor)")
+        results["B"] = run_eval(
+            checkpoint=args.base_checkpoint, pooling="gabor", **common
+        )
+        print_metrics(results["B"])
+
+    report = compare_many(results)
     print(report)
 
     out = Path(args.out_json)
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"base": base, "attention": attn, "verdict_text": report}
+    payload = {k.lower(): v for k, v in results.items()}
+    payload["verdict_text"] = report
     out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"\nSaved {out}")
 

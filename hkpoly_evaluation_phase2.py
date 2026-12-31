@@ -7,13 +7,20 @@ from utils import compute_recall_at_k
 import numpy as np
 from tqdm import tqdm
 from model import SwinModel_Fusion as Model, load_checkpoint_flexible
+from quality_maps import batch_token_weights
 from sklearn.metrics import roc_curve, auc
 
 
-def get_fused_cross_score_matrix(model, cl_tokens, cb_tokens, device, shard_size=4):
+def get_fused_cross_score_matrix(
+    model, cl_tokens, cb_tokens, device, shard_size=4, cl_weights=None, cb_weights=None
+):
     """Pairwise Stage-2 scores. Tokens kept on CPU; shards moved to GPU."""
     cl_tokens = torch.cat(cl_tokens, dim=0).cpu()
     cb_tokens = torch.cat(cb_tokens, dim=0).cpu()
+    if cl_weights is not None:
+        cl_weights = torch.cat(cl_weights, dim=0).cpu()
+    if cb_weights is not None:
+        cb_weights = torch.cat(cb_weights, dim=0).cpu()
     if cl_tokens.ndim != 3 or cb_tokens.ndim != 3:
         raise RuntimeError(
             "Token tensors must be [N, T, D] (full ViT sequence). "
@@ -50,7 +57,16 @@ def get_fused_cross_score_matrix(model, cl_tokens, cb_tokens, device, shard_size
                 pairwise_j = (
                     shard_j.unsqueeze(0).expand(ni, nj, t, d).reshape(ni * nj, t, d).to(device)
                 )
-                similarity_scores, distances = model.combine_features(pairwise_i, pairwise_j)
+                w_i = w_j = None
+                if cl_weights is not None and cb_weights is not None:
+                    wi = cl_weights[i_start:i_end]
+                    wj = cb_weights[j_start:j_end]
+                    tw = wi.shape[1]
+                    w_i = wi.unsqueeze(1).expand(ni, nj, tw).reshape(ni * nj, tw).to(device)
+                    w_j = wj.unsqueeze(0).expand(ni, nj, tw).reshape(ni * nj, tw).to(device)
+                similarity_scores, distances = model.combine_features(
+                    pairwise_i, pairwise_j, weights_1=w_i, weights_2=w_j
+                )
                 scores = (similarity_scores - 0.1 * distances).reshape(ni, nj)
                 similarity_matrix[i_start:i_end, j_start:j_end] = scores.detach().cpu()
                 del pairwise_i, pairwise_j, similarity_scores, distances, scores
@@ -119,6 +135,8 @@ def run_eval(
     missing, _ = load_checkpoint_flexible(model, checkpoint, map_location="cpu")
     if pooling == "mean":
         print("[note] BASE mode: equal mean after fusion (AttentionPool ignored).")
+    elif pooling == "gabor":
+        print("[note] B mode: Gabor quality weights after fusion (no AttentionPool training).")
     elif any("attention_pool" in k for k in missing):
         print(
             "[note] Checkpoint has no AttentionPool weights — "
@@ -127,8 +145,12 @@ def run_eval(
     model.eval()
 
     cl_feats, cb_feats, cl_labels, cb_labels = [], [], [], []
+    cl_w, cb_w = [], []
     with torch.no_grad():
         for (x_cl, x_cb, label) in tqdm(dataloader, desc=f"extract tokens [{pooling}]"):
+            if pooling == "gabor":
+                cl_w.append(batch_token_weights(x_cl).cpu())
+                cb_w.append(batch_token_weights(x_cb).cpu())
             x_cl, x_cb = x_cl.to(device), x_cb.to(device)
             cl_feats.append(model.get_tokens(x_cl, "contactless").detach().cpu())
             cb_feats.append(model.get_tokens(x_cb, "contactbased").detach().cpu())
@@ -141,7 +163,13 @@ def run_eval(
     print(f"Tokens: CL={sum(t.shape[0] for t in cl_feats)}  CB={sum(t.shape[0] for t in cb_feats)}")
 
     scores_mat = get_fused_cross_score_matrix(
-        model, cl_feats, cb_feats, device=device, shard_size=shard_size
+        model,
+        cl_feats,
+        cb_feats,
+        device=device,
+        shard_size=shard_size,
+        cl_weights=cl_w if pooling == "gabor" else None,
+        cb_weights=cb_w if pooling == "gabor" else None,
     )
     scores = scores_mat.cpu().numpy().flatten().tolist()
     labels = torch.eq(cl_label.view(-1, 1) - cb_label.view(1, -1), 0.0).flatten().tolist()
@@ -207,7 +235,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--pooling",
         type=str,
-        choices=["mean", "attention"],
+        choices=["mean", "attention", "gabor"],
         default="attention",
     )
     args = parser.parse_args()
